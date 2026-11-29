@@ -1,0 +1,5 @@
+mlx
+mlx-lm
+huggingface-hub
+psutil
+numpy

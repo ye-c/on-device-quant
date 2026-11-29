@@ -1,0 +1,21 @@
+on-device-quant/
+├── README.md             # 项目说明与实验结论
+├── requirements.txt      # 依赖清单
+├── data/                 # 放置校准集/评测集数据 (git ignore)
+├── models/               # 放置原始模型与量化后模型 (git ignore)
+├── scripts/
+│   ├── download.py       # 模型与数据下载脚本
+│   ├── quantize.py       # 量化核心入口 (GGUF/AWQ 等)
+│   ├── benchmark.py      # 吞吐量、内存峰值、延迟测试脚本
+│   └── evaluate.py       # 困惑度(PPL)/精度评测脚本
+└── src/
+    ├── __init__.py
+    ├── quant/
+    │   ├── __init__.py
+    │   ├── gguf_runner.py # llama.cpp / GGUF 封装
+    │   └── mlx_runner.py  # Apple MLX 引擎封装
+    ├── metrics/
+    │   ├── __init__.py
+    │   ├── memory.py      # 内存监控 (RSS追踪)
+    │   └── latency.py     # 首字与全量生成计时器
+    └── utils.py           # 日志、路径解析等通用工具
