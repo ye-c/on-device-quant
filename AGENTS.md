@@ -1,39 +1,24 @@
 # AGENTS.md
 
-## 1. 项目定位
-本项目是端侧大模型量化实验（On-Device Quantization Experiment）。
-**目标**：为「Lenovo Senior AI Engineer」岗位的面试与能力建设提供真实工程数据支撑。
-**核心叙事**：不是端侧推理算法专家，而是能把研究原型落成设备上可交付工程、并把交付标准立起来的人。
+## Commands
+- **Benchmark**: `python scripts/benchmark.py`
+- **Quantize**: `python scripts/quantize.py`
+- **Evaluate**: `python scripts/evaluate.py`
+- **Format**: `uv run ruff check . --fix`
 
-## 2. 核心实验原则 (硬性要求)
-- **目标是约束优化，绝非提升准确率**。
-  - 公式：`minimize(体积, 延迟, 峰值内存) s.t. 困惑度(PPL)绝对退化 ≤ 设定阈值`。
-  - 测试完毕后再挑阈值等于造假，必须测出帕累托前沿。
-- **必须寻找并报告「崩点」**。压榨到什么极限量化档位时模型完全丧失逻辑，这比单纯报告「压了多少」更有工程价值。
-- **KV Cache 是内存主项**。评估峰值内存时，必须包含长上下文下的 KV cache 占用。
+## Hard Constraints
+- **Hardware Profile**: M3 (16GB unified memory).
+- **Model Size Limit**: 1.5B (e.g., Qwen2.5-1.5B). Do NOT load 7B/8B models.
+- **Engine**: Metal ONLY (Apple MLX or llama.cpp Metal backend).
+- **Objective**: Constraint optimization. `minimize(size, RTF, peak_RSS) s.t. PPL_degradation <= threshold`.
+- **Scope**: Post-Training Quantization (PTQ) only. No training, no backprop.
+- **Memory Metric**: Peak RSS must include KV Cache under long contexts.
 
-## 3. 硬件环境与模型选型红线
-- **本机硬件**：Mac M3 16GB 统一内存。
-- **当前内存状态**：常态化高压（已用 14GB+，重度依赖 Swap 和压缩内存）。
-- **选型路线**：锁定 **1.5B 级别**（Qwen2.5-1.5B）为基座模型。
-- **后端引擎**：强制使用 Metal 硬件加速（Apple MLX 或 llama.cpp 的 Metal 后端）。
+## Local Memory Caveats
+- "15G Used" in Activity Monitor includes 5-6GB file-backed cache (evictable) and 3-4GB compressor (stores 10GB+). 
+- **Risk**: Loading models larger than 2-3GB evicts file cache and forces the compressor to decompress, triggering massive Swap thrashing. Stick strictly to 1.5B models to avoid system freeze.
 
-## 4. 实验与报告红线 (禁止越界)
-- **量化 ≠ 训练**。走 PTQ（训练后量化），不更新权重，不做反向传播。不可在任何文档或代码中宣称「训练」。
-- **诚实报告硬件差异**。Apple Silicon CPU 端对 INT8 点积（dotprod/i8mm）支持不完整，若发现量化后体积下降但速度未升反降，**必须如实记录**，严禁为了数据好看而挑拣指标或篡改事实。
-- **指标闭环**：每一份 benchmark 报告必须包含齐备的 4 项数据：体积、吞吐(RTF/TPS)、峰值内存(RSS)、精度(PPL)。
-
-## 5. 工程约定
-- 代码追求极简。用最少的依赖跑通流程。
-- 实验数据、校准集和权重文件不入 Git。
-- 执行路径：`下载基座 -> 量化各档位 -> 测 PPL (验证退化) -> 测 TPS/RSS (验证性能)`。
-
-## 6. 本机内存物理限制剖析
-macOS 内存构成的客观现实（基于 M3 16GB），指导资源预估：
-- **File-backed Cache (文件缓存)**: 约占 5~6GB。虽计入 Used，但系统随时可回收。这是模型加载时真正能抢占的可用空间。
-- **压缩内存 (Compressor)**: 物理占用 3~4GB，但内部压缩了超 10GB 闲置数据。如果模型过大挤占它触发大规模解压，会立刻引发 Swap 狂飙，导致系统卡死。
-- **Wired Memory (固定内存)**: 约 2GB。系统内核与图形驱动底座，不可回收。
-- **App 活跃内存**: 实际仅 3~4GB。
-
-**推论**：
-可用内存实质上受制于「解压链」的触发阈值。坚持 1.5B 路线，是避开解压地雷、确保端侧实验顺滑的基石。
+## Engineering Rules
+- **Pareto Front**: Find and report the "breaking point" (where logic collapses).
+- **Truthfulness**: Apple Silicon lacks full INT8 dotprod support. If INT8 is smaller but slower than FP16, report it honestly. Do not cherry-pick metrics.
+- **Data**: Exclude raw models, GGUF/Safetensors, and calibration datasets from git.
