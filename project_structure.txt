@@ -5,9 +5,11 @@ on-device-quant/
 ├── models/               # 放置原始模型与量化后模型 (git ignore)
 ├── scripts/
 │   ├── download.py       # 模型与数据下载脚本
-│   ├── quantize.py       # 量化核心入口 (GGUF/AWQ 等)
+│   ├── quantize.py       # 量化核心入口 (PTQ INT8 / INT4)
 │   ├── benchmark.py      # 吞吐量、内存峰值、延迟测试脚本
-│   └── evaluate.py       # 困惑度(PPL)/精度评测脚本
+│   ├── evaluate.py       # 困惑度(PPL)/精度评测脚本
+│   ├── serve.py          # OpenAI 兼容 HTTP 服务 (带 Bearer Key 鉴权)
+│   └── test_client.py    # 服务自动化测试与健康检查脚本
 └── src/
     ├── __init__.py
     ├── quant/

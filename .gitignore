@@ -15,3 +15,8 @@ venv/
 # Logs
 logs/
 *.log
+
+# Internal / Temporary
+handoff*.md
+.pi/
+
