@@ -3,8 +3,8 @@
 
 用法::
 
-    .venv/bin/python3 scripts/benchmark.py --model-path models/Qwen2.5-1.5B --max-tokens 16
-    .venv/bin/python3 scripts/benchmark.py --json   # 仅输出 JSON 报告
+    uv run python scripts/benchmark.py --model-path models/Qwen2.5-1.5B --max-tokens 16
+    uv run python scripts/benchmark.py --json   # 仅输出 JSON 报告
 
 退出码：0 = 完成；1 = 环境内存不足/熔断/推理失败。
 """

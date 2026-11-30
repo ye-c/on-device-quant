@@ -8,9 +8,9 @@
 
 用法::
 
-    .venv/bin/python3 scripts/quantize.py                # 串行量化 8 与 4
-    .venv/bin/python3 scripts/quantize.py --bits 8       # 只补跑单档（修复场景）
-    .venv/bin/python3 scripts/quantize.py --verify-only  # 仅自检，不联网不加载模型
+    uv run python scripts/quantize.py                # 串行量化 8 与 4
+    uv run python scripts/quantize.py --bits 8       # 只补跑单档（修复场景）
+    uv run python scripts/quantize.py --verify-only  # 仅自检，不联网不加载模型
 
 实现约束（来自 mlx_lm.convert 0.32.2 实装核查）：
 - C1 目标目录只要存在就 ValueError → 残缺/需重跑时**仅** rmtree 自管的
@@ -249,7 +249,7 @@ def main(argv=None):
     if args.verify_only:
         if verify(args.model_path, Path(args.output_dir), args.group_size, args.q_mode):
             return 0
-        fail('量化产物不完整，请先执行 .venv/bin/python3 scripts/quantize.py')
+        fail('量化产物不完整，请先执行 uv run python scripts/quantize.py')
 
     if not Path(args.model_path).is_dir():
         fail(f'原生模型目录不存在: {args.model_path}')

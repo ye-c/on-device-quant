@@ -12,8 +12,8 @@
 
 用法::
 
-    .venv/bin/python3 scripts/serve.py
-    .venv/bin/python3 scripts/serve.py --port 18080 --api-key my-secret-key --log-file logs/server.log
+    uv run python scripts/serve.py
+    uv run python scripts/serve.py --port 18080 --api-key my-secret-key --log-file logs/server.log
 
 退出码：0 = 正常停止；1 = 启动失败/端口被占/模型不存在。
 """

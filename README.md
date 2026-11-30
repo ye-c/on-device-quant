@@ -5,8 +5,12 @@
 针对 1.5B 级别模型，度量 PTQ 量化对体积、推理速度 (TTFT / Decode throughput)、峰值内存和模型精度 (困惑度 PPL) 的影响，
 并如实给出帕累托前沿与崩点结论。
 
-## 目录结构
-见 `project_structure.txt`。
+## 环境与依赖
+本项目使用 [uv](https://docs.astral.sh/uv/) 统一管理依赖环境：
+```bash
+# 安装/同步锁定依赖
+uv sync
+```
 
 ## 实验管线
 1. 下载基座模型与评测数据 (`scripts/download.py`)。
@@ -149,23 +153,23 @@ INT4 ttft= 66.08ms [ 63.29~ 77.04] decode=92.80t/s [91.64~92.92] rss=1166.9MB [1
 
 ```bash
 # 1. 下载基座权重与评测数据
-python3 scripts/download.py
+uv run python scripts/download.py
 
 # 2. 串行量化 INT8 / INT4（含幂等自检）
-.venv/bin/python3 scripts/quantize.py
+uv run python scripts/quantize.py
 
 # 3. 三档困惑度（标准 512/512 滑窗，全量 584 窗）
-.venv/bin/python3 scripts/evaluate.py --model-path models/Qwen2.5-1.5B
-.venv/bin/python3 scripts/evaluate.py --model-path models/Qwen2.5-1.5B-INT8
-.venv/bin/python3 scripts/evaluate.py --model-path models/Qwen2.5-1.5B-INT4
+uv run python scripts/evaluate.py --model-path models/Qwen2.5-1.5B
+uv run python scripts/evaluate.py --model-path models/Qwen2.5-1.5B-INT8
+uv run python scripts/evaluate.py --model-path models/Qwen2.5-1.5B-INT4
 
 # 4. 三档延迟 / 吞吐 / 双口径内存
-.venv/bin/python3 scripts/benchmark.py --model-path models/Qwen2.5-1.5B      --max-tokens 128
-.venv/bin/python3 scripts/benchmark.py --model-path models/Qwen2.5-1.5B-INT8 --max-tokens 128
-.venv/bin/python3 scripts/benchmark.py --model-path models/Qwen2.5-1.5B-INT4 --max-tokens 128
+uv run python scripts/benchmark.py --model-path models/Qwen2.5-1.5B      --max-tokens 128
+uv run python scripts/benchmark.py --model-path models/Qwen2.5-1.5B-INT8 --max-tokens 128
+uv run python scripts/benchmark.py --model-path models/Qwen2.5-1.5B-INT4 --max-tokens 128
 
 # 5. 端到端服务启动与自测试
-.venv/bin/python3 scripts/test_client.py --self-test
+uv run python scripts/test_client.py --self-test
 ```
 
 ## 本地 Agent Harness 对话服务接入
@@ -176,10 +180,10 @@ python3 scripts/download.py
 
 ```bash
 # 默认监听 127.0.0.1:8080，加载 INT8 模型，使用默认测试密钥
-.venv/bin/python3 scripts/serve.py
+uv run python scripts/serve.py
 
 # 推荐运行方式：指定持久化日志文件（自动创建父目录），支持 tail -f 实时观测
-.venv/bin/python3 scripts/serve.py --port 8080 --log-file logs/server.log
+uv run python scripts/serve.py --port 8080 --log-file logs/server.log
 
 # 实时查阅服务审计与请求耗时日志
 tail -f logs/server.log
@@ -187,7 +191,7 @@ tail -f logs/server.log
 
 自动化健康、鉴权与功能自测（含日志审计断言）：
 ```bash
-.venv/bin/python3 scripts/test_client.py --self-test
+uv run python scripts/test_client.py --self-test
 ```
 
 ### 2. 结构化日志与请求审计

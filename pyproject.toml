@@ -1,0 +1,16 @@
+[project]
+name = "on-device-quant"
+version = "0.1.0"
+description = "On-device LLM quantization and OpenAI-compatible serving benchmark for Apple Silicon"
+readme = "README.md"
+requires-python = ">=3.12"
+dependencies = [
+    "huggingface-hub",
+    "mlx",
+    "mlx-lm",
+    "numpy",
+    "psutil",
+]
+
+[tool.uv]
+package = false

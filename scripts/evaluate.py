@@ -11,8 +11,8 @@
 
 用法::
 
-    .venv/bin/python3 scripts/evaluate.py --model-path models/Qwen2.5-1.5B-INT8
-    .venv/bin/python3 scripts/evaluate.py --model-path models/Qwen2.5-1.5B-INT8 --max-windows 2
+    uv run python scripts/evaluate.py --model-path models/Qwen2.5-1.5B-INT8
+    uv run python scripts/evaluate.py --model-path models/Qwen2.5-1.5B-INT8 --max-windows 2
 
 退出码：0 = 正常完成；1 = 环境内存不足/熔断/评测失败。
 """

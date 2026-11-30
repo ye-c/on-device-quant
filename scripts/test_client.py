@@ -12,8 +12,8 @@
 
 用法::
 
-    .venv/bin/python3 scripts/test_client.py --self-test  # 自动拉起 18080 服务并完整自测
-    .venv/bin/python3 scripts/test_client.py --port 8080  # 针对已有正在运行的服务测试
+    uv run python scripts/test_client.py --self-test  # 自动拉起 18080 服务并完整自测
+    uv run python scripts/test_client.py --port 8080  # 针对已有正在运行的服务测试
 
 退出码：0 = 6 项测试及日志断言全部通过；1 = 任意测试失败或超时。
 """
