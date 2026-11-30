@@ -11,3 +11,7 @@ __pycache__/
 *$py.class
 .venv/
 venv/
+
+# Logs
+logs/
+*.log
