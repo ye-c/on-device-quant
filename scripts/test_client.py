@@ -4,16 +4,21 @@
 测试用例矩阵（6 项完整闭环 + 日志审计断言）：
   1. [401 无 key]   未带 Authorization 请求 /v1/models，断言返回 401
   2. [401 错 key]   携带错误 Bearer key 请求 /v1/models，断言返回 401
-  3. [GET models]   携带正确 key 请求 /v1/models，断言 200 且 id 包含 Qwen2.5-1.5B-INT8
+  3. [GET models]   携带正确 key 请求 /v1/models，断言 200 且 id 包含 --model-name 特征
   4. [GET health]   携带正确 key 请求 /health，断言 200 OK
-  5. [POST chat]    非流式对话请求，断言 200 且返回非空生成文本
+  5. [POST chat]    非流式对话请求，断言 200 且返回含数字、无 5 次连续同字符重复的健全文本
   6. [POST stream]  流式 SSE 对话请求，断言 text/event-stream、>=2 个 data: 分片与 [DONE] 收尾
   7. [日志审计断言] --self-test 自动校验 --log-file 文件落地、含 401/200 及耗时，绝无密钥泄漏
 
 用法::
 
-    uv run python scripts/test_client.py --self-test  # 自动拉起 18080 服务并完整自测
-    uv run python scripts/test_client.py --port 8080  # 针对已有正在运行的服务测试
+    uv run python scripts/test_client.py --self-test  # 自动拉起服务自测（默认端口 18080）
+    uv run python scripts/test_client.py --port 8080  # 针对已有正在运行的服务测试（默认端口 8080）
+    uv run python scripts/test_client.py --self-test --serve-script scripts/serve_cuda.py \
+        --model-name Qwen2.5-3B --port 18080 --ready-timeout 300  # CUDA 3B 服务门禁
+
+端口口径：不传 `--port` 时，`--self-test` 用 18080（避开 serve 默认 8080 监听口），
+直连模式用 8080。
 
 退出码：0 = 6 项测试及日志断言全部通过；1 = 任意测试失败或超时。
 """
@@ -21,6 +26,7 @@
 import argparse
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -36,6 +42,10 @@ DEFAULT_SELF_TEST_PORT = 18080
 DEFAULT_KEY = 'sk-local-test-key-only'
 WRONG_TEST_KEY = 'sk-invalid-wrong-key-401'
 READY_TIMEOUT_S = 30
+DEFAULT_MODEL_NAME = 'Qwen2.5-1.5B-INT8'
+DEFAULT_SERVE_SCRIPT = 'scripts/serve.py'
+# 退化乱码判据：同一字符连续重复 >= 5 次
+DEGENERATE_REPEAT_RE = re.compile(r'(.)\1{4,}', re.DOTALL)
 
 
 def log(msg):
@@ -47,7 +57,7 @@ def fail(msg):
     return False
 
 
-def run_tests(base_url: str, api_key: str) -> bool:
+def run_tests(base_url: str, api_key: str, model_name: str = DEFAULT_MODEL_NAME) -> bool:
     """对指定服务执行 6 项标准测试用例；全部通过返回 True。"""
     headers_auth = {
         'Authorization': f'Bearer {api_key}',
@@ -88,9 +98,9 @@ def run_tests(base_url: str, api_key: str) -> bool:
                 return fail(f'用例 3 失败：/v1/models 状态码 {resp.status} != 200')
             body = json.loads(resp.read().decode('utf-8'))
             model_ids = [m.get('id', '') for m in body.get('data', [])]
-            if not any('Qwen2.5-1.5B-INT8' in mid for mid in model_ids):
-                return fail(f'用例 3 失败：models 列表中未包含 INT8 模型特征路径，实际: {model_ids}')
-        log(f'用例 3 通过: GET /v1/models 200 OK，包含 INT8 模型 ({model_ids[0]})')
+            if not any(model_name in mid for mid in model_ids):
+                return fail(f'用例 3 失败：models 列表中未包含模型特征 {model_name}，实际: {model_ids}')
+        log(f'用例 3 通过: GET /v1/models 200 OK，包含模型特征 {model_name} ({model_ids[0]})')
     except Exception as exc:
         return fail(f'用例 3 异常: {exc}')
 
@@ -111,7 +121,7 @@ def run_tests(base_url: str, api_key: str) -> bool:
     # ------------------------------------------------------------- 5. 非流式 Chat 200
     chat_url = f'{base_url}/chat/completions'
     payload_sync = {
-        'model': 'Qwen2.5-1.5B-INT8',
+        'model': model_name,
         'messages': [{'role': 'user', 'content': 'Count from 1 to 3.'}],
         'max_tokens': 16,
         'temperature': 0.0,
@@ -133,13 +143,21 @@ def run_tests(base_url: str, api_key: str) -> bool:
             content = choices[0]['message'].get('content', '')
             if not content.strip():
                 return fail('用例 5 失败：非流式回复文本为空')
+            # 健全性断言（AC4）：计数请求须含数字，且不得出现退化乱码（同字符连续重复 >= 5）
+            if not any(ch.isdigit() for ch in content):
+                return fail(f'用例 5 失败：非流式回复不含任何数字字符（疑似退化）: {repr(content[:120])}')
+            degenerate = DEGENERATE_REPEAT_RE.search(content)
+            if degenerate:
+                return fail(
+                    f'用例 5 失败：非流式回复出现退化乱码（同字符连续重复 >= 5）: {repr(degenerate.group())}'
+                )
         log(f'用例 5 通过: POST /v1/chat/completions 非流式 200 OK，回复: {repr(content[:40])}')
     except Exception as exc:
         return fail(f'用例 5 异常: {exc}')
 
     # ------------------------------------------------------------- 6. 流式 Chat 200 (SSE)
     payload_stream = {
-        'model': 'Qwen2.5-1.5B-INT8',
+        'model': model_name,
         'messages': [{'role': 'user', 'content': 'Say hello.'}],
         'max_tokens': 16,
         'temperature': 0.0,
@@ -214,9 +232,17 @@ def verify_log_file(log_file: Path, api_key: str) -> bool:
     return True
 
 
-def self_test(port: int = DEFAULT_SELF_TEST_PORT, api_key: str = DEFAULT_KEY) -> int:
+def self_test(
+    port: int = DEFAULT_SELF_TEST_PORT,
+    api_key: str = DEFAULT_KEY,
+    model_name: str = DEFAULT_MODEL_NAME,
+    serve_script_arg: str = DEFAULT_SERVE_SCRIPT,
+    ready_timeout: int = READY_TIMEOUT_S,
+) -> int:
     """自动化门禁自测：拉起独立服务子进程（挂载临时日志文件）、探测就绪、跑 6 用例、回收并断言日志。"""
-    serve_script = REPO_ROOT / 'scripts' / 'serve.py'
+    serve_script = Path(serve_script_arg)
+    if not serve_script.is_absolute():
+        serve_script = REPO_ROOT / serve_script
     python_bin = sys.executable
 
     log_file = Path(tempfile.gettempdir()) / f'test_serve_{os.getpid()}_{int(time.time())}.log'
@@ -250,9 +276,9 @@ def self_test(port: int = DEFAULT_SELF_TEST_PORT, api_key: str = DEFAULT_KEY) ->
         headers = {'Authorization': f'Bearer {api_key}'}
         ready = False
         start_time = time.time()
-        log(f'轮询探测健康探针: {health_url} (至多等待 {READY_TIMEOUT_S}s 权重加载)...')
+        log(f'轮询探测健康探针: {health_url} (至多等待 {ready_timeout}s 权重加载)...')
 
-        while time.time() - start_time < READY_TIMEOUT_S:
+        while time.time() - start_time < ready_timeout:
             if proc.poll() is not None:
                 _, err = proc.communicate()
                 print(f'[test_client] 服务端子进程过早退出 (exit {proc.returncode}):\n{err}', file=sys.stderr)
@@ -270,14 +296,14 @@ def self_test(port: int = DEFAULT_SELF_TEST_PORT, api_key: str = DEFAULT_KEY) ->
             time.sleep(0.5)
 
         if not ready:
-            print(f'[test_client] 服务端在 {READY_TIMEOUT_S}s 内未就绪', file=sys.stderr)
+            print(f'[test_client] 服务端在 {ready_timeout}s 内未就绪', file=sys.stderr)
             return 1
 
         elapsed = time.time() - start_time
         log(f'服务端已就绪 (耗时 {elapsed:.1f}s)')
 
         base_url = f'http://{DEFAULT_HOST}:{port}/v1'
-        tests_ok = run_tests(base_url, api_key)
+        tests_ok = run_tests(base_url, api_key, model_name)
     finally:
         if proc is not None and proc.poll() is None:
             log('回收服务端子进程 (terminate)...')
@@ -307,16 +333,35 @@ def self_test(port: int = DEFAULT_SELF_TEST_PORT, api_key: str = DEFAULT_KEY) ->
 def main(argv=None):
     parser = argparse.ArgumentParser(description='OpenAI 兼容端侧模型服务端到端测试客户端')
     parser.add_argument('--host', default=DEFAULT_HOST, help='服务监听地址')
-    parser.add_argument('--port', type=int, default=DEFAULT_PORT, help='服务端口')
+    parser.add_argument(
+        '--port',
+        type=int,
+        default=None,
+        help='服务端口 (--self-test 缺省 18080，直连缺省 8080)',
+    )
     parser.add_argument('--api-key', default=DEFAULT_KEY, help='鉴权密钥')
     parser.add_argument('--self-test', action='store_true', help='自动化启动 18080 端口服务并完整自测')
+    parser.add_argument('--model-name', default=DEFAULT_MODEL_NAME, help='被测服务挂载的模型标识特征')
+    parser.add_argument('--serve-script', default=DEFAULT_SERVE_SCRIPT, help='--self-test 拉起的服务端脚本')
+    parser.add_argument(
+        '--ready-timeout',
+        type=int,
+        default=READY_TIMEOUT_S,
+        help='--self-test 等待服务就绪的秒数 (大模型权重加载需放宽)',
+    )
     args = parser.parse_args(argv)
 
     if args.self_test:
-        return self_test(port=DEFAULT_SELF_TEST_PORT, api_key=args.api_key)
+        return self_test(
+            port=args.port or DEFAULT_SELF_TEST_PORT,
+            api_key=args.api_key,
+            model_name=args.model_name,
+            serve_script_arg=args.serve_script,
+            ready_timeout=args.ready_timeout,
+        )
 
-    base_url = f'http://{args.host}:{args.port}/v1'
-    success = run_tests(base_url, args.api_key)
+    base_url = f'http://{args.host}:{args.port or DEFAULT_PORT}/v1'
+    success = run_tests(base_url, args.api_key, args.model_name)
     return 0 if success else 1
 
 
