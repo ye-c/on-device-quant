@@ -17,6 +17,7 @@
 import asyncio
 import importlib.util
 import json
+import re
 import unittest
 from pathlib import Path
 
@@ -448,6 +449,355 @@ class HttpContractTest(unittest.TestCase):
         )
         self.assertEqual(status, 200)
 
+    def test_non_stream_tool_calls_extracted(self):
+        tool_reply = '<tool_call>\n{"name": "get_current_weather", "arguments": {"location": "Beijing"}}\n</tool_call>'
+        self.instances['Qwen2.5-3B-Instruct-Q4_K_M'].reply = tool_reply
+        tools = [
+            {
+                'type': 'function',
+                'function': {
+                    'name': 'get_current_weather',
+                    'description': '获取天气',
+                    'parameters': {
+                        'type': 'object',
+                        'properties': {'location': {'type': 'string'}},
+                    },
+                },
+            }
+        ]
+        status, raw = asgi_request(
+            self.app,
+            'POST',
+            '/v1/chat/completions',
+            headers=AUTH,
+            payload={
+                'model': 'Q4_K_M',
+                'messages': [{'role': 'user', 'content': '北京天气'}],
+                'tools': tools,
+            },
+        )
+        self.assertEqual(status, 200)
+        data = json.loads(raw)
+        choice = data['choices'][0]
+        self.assertEqual(choice['finish_reason'], 'tool_calls')
+        self.assertIsNone(choice['message']['content'])
+        self.assertIn('tool_calls', choice['message'])
+        tcs = choice['message']['tool_calls']
+        self.assertEqual(len(tcs), 1)
+        self.assertEqual(tcs[0]['index'], 0)
+        self.assertTrue(re.match(r'^call_[0-9a-f]{8}$', tcs[0]['id']))
+        self.assertEqual(tcs[0]['type'], 'function')
+        self.assertEqual(tcs[0]['function']['name'], 'get_current_weather')
+        self.assertEqual(json.loads(tcs[0]['function']['arguments']), {'location': 'Beijing'})
+
+    def test_non_stream_tool_calls_with_preceding_text(self):
+        tool_reply = '为您查询北京天气：\n<tool_call>\n{"name": "get_weather", "arguments": {"city": "Beijing"}}\n</tool_call>'
+        self.instances['Qwen2.5-3B-Instruct-Q4_K_M'].reply = tool_reply
+        tools = [{'type': 'function', 'function': {'name': 'get_weather'}}]
+        status, raw = asgi_request(
+            self.app,
+            'POST',
+            '/v1/chat/completions',
+            headers=AUTH,
+            payload={
+                'model': 'Q4_K_M',
+                'messages': [{'role': 'user', 'content': 'hi'}],
+                'tools': tools,
+            },
+        )
+        self.assertEqual(status, 200)
+        choice = json.loads(raw)['choices'][0]
+        self.assertEqual(choice['finish_reason'], 'tool_calls')
+        self.assertEqual(choice['message']['content'], '为您查询北京天气：')
+        self.assertEqual(len(choice['message']['tool_calls']), 1)
+
+    def test_non_stream_tool_calls_disabled_when_no_tools_or_choice_none(self):
+        tool_reply = '<tool_call>\n{"name": "get_weather", "arguments": {"city": "Beijing"}}\n</tool_call>'
+        self.instances['Qwen2.5-3B-Instruct-Q4_K_M'].reply = tool_reply
+        tools = [{'type': 'function', 'function': {'name': 'get_weather'}}]
+
+        # 1. 未声明 tools -> 原样返回普通文本
+        status, raw = asgi_request(
+            self.app,
+            'POST',
+            '/v1/chat/completions',
+            headers=AUTH,
+            payload={'model': 'Q4_K_M', 'messages': [{'role': 'user', 'content': 'hi'}]},
+        )
+        self.assertEqual(status, 200)
+        choice = json.loads(raw)['choices'][0]
+        self.assertEqual(choice['finish_reason'], 'stop')
+        self.assertEqual(choice['message']['content'], tool_reply)
+        self.assertNotIn('tool_calls', choice['message'])
+
+        # 2. tool_choice="none" -> 禁用解析
+        status, raw = asgi_request(
+            self.app,
+            'POST',
+            '/v1/chat/completions',
+            headers=AUTH,
+            payload={
+                'model': 'Q4_K_M',
+                'messages': [{'role': 'user', 'content': 'hi'}],
+                'tools': tools,
+                'tool_choice': 'none',
+            },
+        )
+        self.assertEqual(status, 200)
+        choice = json.loads(raw)['choices'][0]
+        self.assertEqual(choice['finish_reason'], 'stop')
+        self.assertEqual(choice['message']['content'], tool_reply)
+        self.assertNotIn('tool_calls', choice['message'])
+
+    def test_non_stream_malformed_tool_call_fallback(self):
+        malformed = '<tool_call>\n{"name": "bad", "arguments": malformed\n</tool_call>'
+        self.instances['Qwen2.5-3B-Instruct-Q4_K_M'].reply = malformed
+        status, raw = asgi_request(
+            self.app,
+            'POST',
+            '/v1/chat/completions',
+            headers=AUTH,
+            payload={
+                'model': 'Q4_K_M',
+                'messages': [{'role': 'user', 'content': 'hi'}],
+                'tools': [{'type': 'function', 'function': {'name': 'bad'}}],
+            },
+        )
+        self.assertEqual(status, 200)
+        choice = json.loads(raw)['choices'][0]
+        self.assertEqual(choice['finish_reason'], 'stop')
+        self.assertEqual(choice['message']['content'], malformed)
+        self.assertNotIn('tool_calls', choice['message'])
+
+    def test_non_stream_mixed_valid_and_invalid_tool_calls(self):
+        mixed = 'head<tool_call>bad json</tool_call>mid<tool_call>{"name": "f", "arguments": {"x": 1}}</tool_call>tail'
+        self.instances['Qwen2.5-3B-Instruct-Q4_K_M'].reply = mixed
+        status, raw = asgi_request(
+            self.app,
+            'POST',
+            '/v1/chat/completions',
+            headers=AUTH,
+            payload={
+                'model': 'Q4_K_M',
+                'messages': [{'role': 'user', 'content': 'hi'}],
+                'tools': [{'type': 'function', 'function': {'name': 'f'}}],
+            },
+        )
+        self.assertEqual(status, 200)
+        choice = json.loads(raw)['choices'][0]
+        self.assertEqual(choice['finish_reason'], 'tool_calls')
+        self.assertEqual(choice['message']['content'], 'head<tool_call>bad json</tool_call>midtail')
+        self.assertEqual(len(choice['message']['tool_calls']), 1)
+        self.assertEqual(choice['message']['tool_calls'][0]['index'], 0)
+        self.assertEqual(choice['message']['tool_calls'][0]['function']['name'], 'f')
+
+    def test_stream_tool_calls_incremental_delta(self):
+        pieces = [
+            '好的，正在检索。\n<tool',
+            '_call>\n{"name": "search", "arguments": {"query": "py',
+            'thon", "limit": 10}}</tool_call>',
+        ]
+        self.instances['Qwen2.5-3B-Instruct-Q4_K_M'].pieces = pieces
+        tools = [{'type': 'function', 'function': {'name': 'search'}}]
+        status, raw = asgi_request(
+            self.app,
+            'POST',
+            '/v1/chat/completions',
+            headers=AUTH,
+            payload={
+                'model': 'Q4_K_M',
+                'stream': True,
+                'messages': [{'role': 'user', 'content': 'hi'}],
+                'tools': tools,
+            },
+        )
+        self.assertEqual(status, 200)
+        payloads = parse_sse(raw)
+        self.assertEqual(payloads[-1], '[DONE]')
+        tail = payloads[-2]
+        self.assertEqual(tail['choices'][0]['finish_reason'], 'tool_calls')
+
+        # 检查首包内容流出
+        contents = [
+            p['choices'][0]['delta'].get('content')
+            for p in payloads[:-2]
+            if p['choices'][0]['delta'].get('content')
+        ]
+        self.assertEqual(''.join(contents), '好的，正在检索。\n')
+
+        # 收集 tool_calls delta
+        tc_deltas = [
+            p['choices'][0]['delta']['tool_calls'][0]
+            for p in payloads[:-2]
+            if 'tool_calls' in p['choices'][0]['delta']
+        ]
+        # 首个 tool_calls 块需含 name, id 与 index=0
+        first_tc = tc_deltas[0]
+        self.assertEqual(first_tc['index'], 0)
+        self.assertEqual(first_tc['function']['name'], 'search')
+        call_id = first_tc['id']
+        self.assertTrue(re.match(r'^call_[0-9a-f]{8}$', call_id))
+
+        # 收集 arguments 差量
+        arg_diffs = [
+            tc['function']['arguments']
+            for tc in tc_deltas
+            if 'arguments' in tc.get('function', {})
+        ]
+        full_args = ''.join(arg_diffs)
+        self.assertEqual(json.loads(full_args), {'query': 'python', 'limit': 10})
+
+    def test_stream_multiple_tool_calls(self):
+        pieces = [
+            '<tool_call>\n{"name": "f1", "arguments": {"a": 1}}</tool_call>\n',
+            '<tool_call>\n{"name": "f2", "arguments": {"b": 2}}</tool_call>',
+        ]
+        self.instances['Qwen2.5-3B-Instruct-Q4_K_M'].pieces = pieces
+        tools = [
+            {'type': 'function', 'function': {'name': 'f1'}},
+            {'type': 'function', 'function': {'name': 'f2'}},
+        ]
+        status, raw = asgi_request(
+            self.app,
+            'POST',
+            '/v1/chat/completions',
+            headers=AUTH,
+            payload={
+                'model': 'Q4_K_M',
+                'stream': True,
+                'messages': [{'role': 'user', 'content': 'hi'}],
+                'tools': tools,
+            },
+        )
+        self.assertEqual(status, 200)
+        payloads = parse_sse(raw)
+        tail = payloads[-2]
+        self.assertEqual(tail['choices'][0]['finish_reason'], 'tool_calls')
+
+        indices = set()
+        ids = {}
+        args_by_idx = {0: [], 1: []}
+        for p in payloads[:-2]:
+            if 'tool_calls' in p['choices'][0]['delta']:
+                tc = p['choices'][0]['delta']['tool_calls'][0]
+                idx = tc['index']
+                indices.add(idx)
+                if 'id' in tc:
+                    ids[idx] = tc['id']
+                if 'arguments' in tc.get('function', {}):
+                    args_by_idx[idx].append(tc['function']['arguments'])
+
+        self.assertEqual(indices, {0, 1})
+        self.assertNotEqual(ids[0], ids[1])
+        self.assertTrue(re.match(r'^call_[0-9a-f]{8}$', ids[0]))
+        self.assertTrue(re.match(r'^call_[0-9a-f]{8}$', ids[1]))
+        self.assertEqual(json.loads(''.join(args_by_idx[0])), {'a': 1})
+        self.assertEqual(json.loads(''.join(args_by_idx[1])), {'b': 2})
+
+    def test_stream_tool_calls_disabled_without_tools(self):
+        pieces = ['<tool_call>\n{"name": "f1"}\n</tool_call>']
+        self.instances['Qwen2.5-3B-Instruct-Q4_K_M'].pieces = pieces
+        status, raw = asgi_request(
+            self.app,
+            'POST',
+            '/v1/chat/completions',
+            headers=AUTH,
+            payload={
+                'model': 'Q4_K_M',
+                'stream': True,
+                'messages': [{'role': 'user', 'content': 'hi'}],
+            },
+        )
+        self.assertEqual(status, 200)
+        payloads = parse_sse(raw)
+        tail = payloads[-2]
+        self.assertEqual(tail['choices'][0]['finish_reason'], 'stop')
+        contents = [
+            p['choices'][0]['delta'].get('content')
+            for p in payloads[:-2]
+            if p['choices'][0]['delta'].get('content')
+        ]
+        self.assertEqual(''.join(contents), pieces[0])
+
+    def test_stream_tool_call_truncated_length(self):
+        pieces = ['<tool_call>\n{"name": "search", "arguments": {"q": "unclosed']
+        self.instances['Qwen2.5-3B-Instruct-Q4_K_M'].pieces = pieces
+        self.instances['Qwen2.5-3B-Instruct-Q4_K_M'].piece_finish = 'length'
+        tools = [{'type': 'function', 'function': {'name': 'search'}}]
+        status, raw = asgi_request(
+            self.app,
+            'POST',
+            '/v1/chat/completions',
+            headers=AUTH,
+            payload={
+                'model': 'Q4_K_M',
+                'stream': True,
+                'messages': [{'role': 'user', 'content': 'hi'}],
+                'tools': tools,
+            },
+        )
+        self.assertEqual(status, 200)
+        payloads = parse_sse(raw)
+        tail = payloads[-2]
+        self.assertEqual(tail['choices'][0]['finish_reason'], 'length')
+
+    def test_stream_tool_call_unclosed_fallback_content(self):
+        pieces = ['<tool_call>not a json']
+        self.instances['Qwen2.5-3B-Instruct-Q4_K_M'].pieces = pieces
+        self.instances['Qwen2.5-3B-Instruct-Q4_K_M'].piece_finish = 'stop'
+        tools = [{'type': 'function', 'function': {'name': 'search'}}]
+        status, raw = asgi_request(
+            self.app,
+            'POST',
+            '/v1/chat/completions',
+            headers=AUTH,
+            payload={
+                'model': 'Q4_K_M',
+                'stream': True,
+                'messages': [{'role': 'user', 'content': 'hi'}],
+                'tools': tools,
+            },
+        )
+        self.assertEqual(status, 200)
+        payloads = parse_sse(raw)
+        tail = payloads[-2]
+        self.assertEqual(tail['choices'][0]['finish_reason'], 'stop')
+        contents = [
+            p['choices'][0]['delta'].get('content')
+            for p in payloads[:-2]
+            if p['choices'][0]['delta'].get('content')
+        ]
+        self.assertEqual(''.join(contents), '<tool_call>not a json')
+
+    def test_stream_tool_call_illegal_close_fallback_stop(self):
+        # R1: 闭合标签到达但括号未配平时判定为非法闭合，按 D3 冲刷缓冲原文为 delta.content 并置 finish_reason='stop'
+        pieces = ['<tool_call>\n{"name": "f", "arguments": {"a": 1</tool_call>']
+        self.instances['Qwen2.5-3B-Instruct-Q4_K_M'].pieces = pieces
+        self.instances['Qwen2.5-3B-Instruct-Q4_K_M'].piece_finish = 'stop'
+        tools = [{'type': 'function', 'function': {'name': 'f'}}]
+        status, raw = asgi_request(
+            self.app,
+            'POST',
+            '/v1/chat/completions',
+            headers=AUTH,
+            payload={
+                'model': 'Q4_K_M',
+                'stream': True,
+                'messages': [{'role': 'user', 'content': 'hi'}],
+                'tools': tools,
+            },
+        )
+        self.assertEqual(status, 200)
+        payloads = parse_sse(raw)
+        tail = payloads[-2]
+        self.assertEqual(tail['choices'][0]['finish_reason'], 'stop')
+        contents = [
+            p['choices'][0]['delta'].get('content')
+            for p in payloads[:-2]
+            if p['choices'][0]['delta'].get('content')
+        ]
+        self.assertEqual(''.join(contents), '<tool_call>\n{"name": "f", "arguments": {"a": 1</tool_call>')
+
 
 # ------------------------------------------------------------------ 提示词分流
 class PromptTest(unittest.TestCase):
@@ -468,6 +818,145 @@ class PromptTest(unittest.TestCase):
         prompt = build_prompt([{'role': 'user', 'content': 'ping'}], 'Qwen2.5-3B')
         self.assertEqual(prompt, 'user: ping\nassistant:')
         self.assertIn('\nuser:', stop_sequences('Qwen2.5-3B'))
+
+    def test_tools_prompt_injection(self):
+        tools = [
+            {
+                'type': 'function',
+                'function': {
+                    'name': 'get_current_weather',
+                    'description': '获取当地天气',
+                    'parameters': {
+                        'type': 'object',
+                        'properties': {'location': {'type': 'string'}},
+                    },
+                },
+            }
+        ]
+        # 1. 存在 system 消息时
+        prompt_with_sys = build_prompt(
+            [
+                {'role': 'system', 'content': '你是一个专业助手'},
+                {'role': 'user', 'content': '北京天气？'},
+            ],
+            'Qwen2.5-3B-Instruct-Q4_K_M',
+            tools=tools,
+        )
+        self.assertIn('# Tools', prompt_with_sys)
+        self.assertIn('<tools>\n', prompt_with_sys)
+        self.assertIn('获取当地天气', prompt_with_sys)
+        self.assertIn('<tool_call>', prompt_with_sys)
+        self.assertIn('你是一个专业助手\n\n# Tools', prompt_with_sys)
+        # 验证单收尾（杜绝双 <|im_end|>）
+        sys_block = prompt_with_sys.split('<|im_start|>user')[0]
+        self.assertEqual(sys_block.count('<|im_end|>'), 1)
+        self.assertNotIn('<|im_end|><|im_end|>', prompt_with_sys)
+
+        # 2. 不存在 system 消息时，回退默认助手语句
+        prompt_no_sys = build_prompt(
+            [{'role': 'user', 'content': '北京天气？'}],
+            'Qwen2.5-3B-Instruct-Q4_K_M',
+            tools=tools,
+        )
+        self.assertIn('You are Qwen, created by Alibaba Cloud. You are a helpful assistant.\n\n# Tools', prompt_no_sys)
+
+    def test_tools_prompt_tool_choice_none(self):
+        tools = [{'type': 'function', 'function': {'name': 'test'}}]
+        prompt = build_prompt(
+            [{'role': 'user', 'content': 'hi'}],
+            'Qwen2.5-3B-Instruct-Q4_K_M',
+            tools=tools,
+            tool_choice='none',
+        )
+        self.assertNotIn('# Tools', prompt)
+        self.assertNotIn('<tools>', prompt)
+
+    def test_tools_prompt_base_model_no_tools(self):
+        tools = [{'type': 'function', 'function': {'name': 'test'}}]
+        prompt = build_prompt(
+            [{'role': 'user', 'content': 'hi'}],
+            'Qwen2.5-3B',
+            tools=tools,
+        )
+        self.assertNotIn('# Tools', prompt)
+        self.assertEqual(prompt, 'user: hi\nassistant:')
+
+    def test_tools_prompt_history_tool_response_aggregation(self):
+        messages = [
+            {'role': 'user', 'content': '查两个地方天气'},
+            {'role': 'tool', 'tool_call_id': 'c1', 'content': '北京: 晴'},
+            {'role': 'tool', 'tool_call_id': 'c2', 'content': '上海: 雨'},
+        ]
+        prompt = build_prompt(messages, 'Qwen2.5-3B-Instruct-Q4_K_M')
+        expected = (
+            '<|im_start|>user\n'
+            '<tool_response>\n北京: 晴\n</tool_response>\n'
+            '<tool_response>\n上海: 雨\n</tool_response>'
+            '<|im_end|>\n'
+        )
+        self.assertIn(expected, prompt)
+
+    def test_tools_prompt_history_assistant_tool_calls(self):
+        # 1. 携带 content 与 tool_calls
+        messages = [
+            {'role': 'user', 'content': '查天气'},
+            {
+                'role': 'assistant',
+                'content': '马上查询：',
+                'tool_calls': [
+                    {
+                        'id': 'call_1',
+                        'type': 'function',
+                        'function': {'name': 'get_weather', 'arguments': '{"loc": "BJ"}'},
+                    }
+                ],
+            },
+        ]
+        prompt = build_prompt(messages, 'Qwen2.5-3B-Instruct-Q4_K_M')
+        expected = (
+            '<|im_start|>assistant\n'
+            '马上查询：\n'
+            '<tool_call>\n{"name": "get_weather", "arguments": {"loc": "BJ"}}\n</tool_call>'
+            '<|im_end|>\n'
+        )
+        self.assertIn(expected, prompt)
+
+        # 2. content 为空，仅 tool_calls
+        messages_no_content = [
+            {
+                'role': 'assistant',
+                'content': '',
+                'tool_calls': [
+                    {
+                        'id': 'call_1',
+                        'type': 'function',
+                        'function': {'name': 'get_weather', 'arguments': {'loc': 'SH'}},
+                    }
+                ],
+            }
+        ]
+        prompt_nc = build_prompt(messages_no_content, 'Qwen2.5-3B-Instruct-Q4_K_M')
+        expected_nc = (
+            '<|im_start|>assistant\n'
+            '<tool_call>\n{"name": "get_weather", "arguments": {"loc": "SH"}}\n</tool_call>'
+            '<|im_end|>\n'
+        )
+        self.assertIn(expected_nc, prompt_nc)
+
+    def test_tools_prompt_history_arguments_deserialization_and_fallback(self):
+        # 容错：非法 JSON 字符串降级原样字符串，不崩溃
+        messages = [
+            {
+                'role': 'assistant',
+                'tool_calls': [
+                    {
+                        'function': {'name': 'broken', 'arguments': 'invalid json {'},
+                    }
+                ],
+            }
+        ]
+        prompt = build_prompt(messages, 'Qwen2.5-3B-Instruct-Q4_K_M')
+        self.assertIn('"arguments": "invalid json {"', prompt)
 
 
 if __name__ == '__main__':

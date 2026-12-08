@@ -33,10 +33,12 @@ import gc
 import json
 import logging
 import os
+import re
 import subprocess
 import sys
 import threading
 import time
+import uuid
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -152,20 +154,141 @@ def extract_text(content) -> str:
     return str(content)
 
 
-def build_prompt(messages, model_id: str) -> str:
-    """按模型类型拼提示词：instruct -> ChatML，其余 -> role 前缀拼接（不抛异常）。"""
-    parts = []
-    if is_instruct_model(model_id):
-        for msg in messages:
-            role = msg.get('role', 'user')
-            content = extract_text(msg.get('content'))
-            parts.append(f'<|im_start|>{role}\n{content}<|im_end|>\n')
-        parts.append('<|im_start|>assistant\n')
-        return ''.join(parts)
+def parse_tool_calls(text: str) -> tuple[list[dict], str]:
+    """从模型输出文本中提取 <tool_call> 标签内的工具调用。返回 (tool_calls, stripped_text)。"""
+    tool_calls = []
+    valid_spans = []
+    pattern = re.compile(r'<tool_call>\s*(.*?)\s*</tool_call>', re.DOTALL)
+    for m in pattern.finditer(text):
+        raw_snippet = m.group(1).strip()
+        try:
+            data = json.loads(raw_snippet)
+            if not isinstance(data, dict):
+                continue
+            name = data.get('name')
+            if not name or not isinstance(name, str):
+                continue
+            args = data.get('arguments', {})
+            if isinstance(args, (dict, list)):
+                args_str = json.dumps(args, ensure_ascii=False)
+            elif isinstance(args, str):
+                args_str = args
+            else:
+                args_str = json.dumps(args, ensure_ascii=False)
+            tool_calls.append(
+                {
+                    'index': len(tool_calls),
+                    'id': f'call_{uuid.uuid4().hex[:8]}',
+                    'type': 'function',
+                    'function': {'name': name, 'arguments': args_str},
+                }
+            )
+            valid_spans.append((m.start(), m.end()))
+        except Exception:
+            continue
 
-    for msg in messages:
-        parts.append(f'{msg.get("role", "user")}: {extract_text(msg.get("content"))}')
-    return '\n'.join(parts) + '\nassistant:'
+    if not valid_spans:
+        return tool_calls, text
+
+    parts = []
+    last_end = 0
+    for s_start, s_end in valid_spans:
+        parts.append(text[last_end:s_start])
+        last_end = s_end
+    parts.append(text[last_end:])
+    stripped = ''.join(parts).strip()
+    return tool_calls, stripped
+
+
+def build_prompt(
+    messages,
+    model_id: str,
+    tools: list | None = None,
+    tool_choice: str | dict | None = None,
+) -> str:
+    """按模型类型拼提示词：instruct -> ChatML，其余 -> role 前缀拼接（不抛异常）。"""
+    if not is_instruct_model(model_id):
+        parts = []
+        for msg in messages:
+            parts.append(f'{msg.get("role", "user")}: {extract_text(msg.get("content"))}')
+        return '\n'.join(parts) + '\nassistant:'
+
+    parts = []
+    use_tools = bool(tools) and tool_choice != 'none'
+
+    has_initial_system = bool(messages) and messages[0].get('role') == 'system'
+    system_content = extract_text(messages[0].get('content')) if has_initial_system else ''
+
+    if use_tools:
+        tools_text = '\n'.join(json.dumps(t, ensure_ascii=False) for t in tools)
+        base_system = (
+            system_content
+            if system_content
+            else 'You are Qwen, created by Alibaba Cloud. You are a helpful assistant.'
+        )
+        full_system = (
+            f'{base_system}\n\n'
+            f'# Tools\n\n'
+            f'You may call one or more functions to assist with the user query.\n\n'
+            f'You are provided with function signatures within <tools></tools> XML tags:\n'
+            f'<tools>\n{tools_text}\n</tools>\n\n'
+            f'For each function call, return a json object with function name and arguments within <tool_call></tool_call> XML tags:\n'
+            f'<tool_call>\n'
+            f'{{"name": <function-name>, "arguments": <args-json-object>}}\n'
+            f'</tool_call>'
+        )
+        parts.append(f'<|im_start|>system\n{full_system}<|im_end|>\n')
+        remaining_messages = messages[1:] if has_initial_system else messages
+    else:
+        if has_initial_system:
+            parts.append(f'<|im_start|>system\n{system_content}<|im_end|>\n')
+            remaining_messages = messages[1:]
+        else:
+            remaining_messages = messages
+
+    i = 0
+    while i < len(remaining_messages):
+        msg = remaining_messages[i]
+        role = msg.get('role', 'user')
+
+        if role in ('tool', 'function'):
+            tool_responses = []
+            while i < len(remaining_messages) and remaining_messages[i].get('role') in ('tool', 'function'):
+                t_content = extract_text(remaining_messages[i].get('content'))
+                tool_responses.append(f'<tool_response>\n{t_content}\n</tool_response>')
+                i += 1
+            joined = '\n'.join(tool_responses)
+            parts.append(f'<|im_start|>user\n{joined}<|im_end|>\n')
+            continue
+
+        if role == 'assistant' and msg.get('tool_calls'):
+            content = extract_text(msg.get('content'))
+            tc_blocks = []
+            for call in msg.get('tool_calls') or []:
+                func = call.get('function') if isinstance(call, dict) and 'function' in call else call
+                name = func.get('name', '') if isinstance(func, dict) else ''
+                raw_args = func.get('arguments', {}) if isinstance(func, dict) else {}
+                if isinstance(raw_args, str):
+                    try:
+                        parsed_args = json.loads(raw_args)
+                    except Exception:
+                        parsed_args = raw_args
+                else:
+                    parsed_args = raw_args
+                call_json = json.dumps({'name': name, 'arguments': parsed_args}, ensure_ascii=False)
+                tc_blocks.append(f'<tool_call>\n{call_json}\n</tool_call>')
+            tc_str = '\n'.join(tc_blocks)
+            body = f'{content}\n{tc_str}' if content else tc_str
+            parts.append(f'<|im_start|>assistant\n{body}<|im_end|>\n')
+            i += 1
+            continue
+
+        content = extract_text(msg.get('content'))
+        parts.append(f'<|im_start|>{role}\n{content}<|im_end|>\n')
+        i += 1
+
+    parts.append('<|im_start|>assistant\n')
+    return ''.join(parts)
 
 
 def stop_sequences(model_id: str) -> list[str]:
@@ -522,7 +645,11 @@ def create_app(manager: ModelManager, api_key: str):
             return _error(500, str(exc))
 
         messages = body.get('messages') or []
-        prompt = build_prompt(messages, model_id)
+        tools = body.get('tools')
+        tool_choice = body.get('tool_choice')
+        use_tools = is_instruct_model(model_id) and bool(tools) and tool_choice != 'none'
+
+        prompt = build_prompt(messages, model_id, tools=tools, tool_choice=tool_choice)
         kwargs = _completion_kwargs(body, model_id)
 
         # 预检输入 token 数，若超过模型 n_ctx，直接在握手前返回 400（OpenAI 标准行为），
@@ -554,8 +681,25 @@ def create_app(manager: ModelManager, api_key: str):
             usage = result.get('usage') or {}
             tokens = int(usage.get('completion_tokens', 0))
             finish_reason = choice.get('finish_reason')
-            if finish_reason not in ('stop', 'length'):
-                finish_reason = 'length' if tokens >= kwargs['max_tokens'] else 'stop'
+
+            if use_tools:
+                tool_calls, stripped = parse_tool_calls(text)
+                if tool_calls:
+                    finish_reason = 'tool_calls'
+                    msg_obj = {
+                        'role': 'assistant',
+                        'content': stripped or None,
+                        'tool_calls': tool_calls,
+                    }
+                else:
+                    if finish_reason not in ('stop', 'length'):
+                        finish_reason = 'length' if tokens >= kwargs['max_tokens'] else 'stop'
+                    msg_obj = {'role': 'assistant', 'content': text}
+            else:
+                if finish_reason not in ('stop', 'length'):
+                    finish_reason = 'length' if tokens >= kwargs['max_tokens'] else 'stop'
+                msg_obj = {'role': 'assistant', 'content': text}
+
             return {
                 'id': f'chatcmpl-{int(time.time() * 1000)}',
                 'object': 'chat.completion',
@@ -564,7 +708,7 @@ def create_app(manager: ModelManager, api_key: str):
                 'choices': [
                     {
                         'index': 0,
-                        'message': {'role': 'assistant', 'content': text},
+                        'message': msg_obj,
                         'finish_reason': finish_reason,
                     }
                 ],
@@ -578,6 +722,16 @@ def create_app(manager: ModelManager, api_key: str):
         created = int(time.time())
         chunk_id = f'chatcmpl-{int(time.time() * 1000)}'
 
+        def _chunk(delta: dict, finish: str | None = None) -> str:
+            payload = {
+                'id': chunk_id,
+                'object': 'chat.completion.chunk',
+                'created': created,
+                'model': model_id,
+                'choices': [{'index': 0, 'delta': delta, 'finish_reason': finish}],
+            }
+            return f'data: {json.dumps(payload, ensure_ascii=False)}\n\n'
+
         async def event_stream():
             # Starlette 1.10 起 StreamingResponse 只接受异步迭代器（同步生成器会产出空 body），
             # 而 llama_cpp 的流式迭代是同步阻塞调用 -> 逐片丢进线程池取，事件循环不被占用。
@@ -589,25 +743,179 @@ def create_app(manager: ModelManager, api_key: str):
                 try:
                     # iterator 必须在 try 内创建：首片前抛错（如 prompt 超 n_ctx）也要归还锁
                     iterator = lease.llm(prompt, **kwargs, stream=True)
-                    while True:
-                        piece = await run_in_threadpool(next, iterator, sentinel)
-                        if piece is sentinel:
-                            break
-                        choice = piece['choices'][0]
-                        if choice.get('finish_reason'):
-                            finish_reason = choice['finish_reason']
-                        delta = choice.get('text', '')
-                        if not delta:
-                            continue
-                        pieces += 1
-                        payload = {
-                            'id': chunk_id,
-                            'object': 'chat.completion.chunk',
-                            'created': created,
-                            'model': model_id,
-                            'choices': [{'index': 0, 'delta': {'content': delta}, 'finish_reason': None}],
-                        }
-                        yield f'data: {json.dumps(payload, ensure_ascii=False)}\n\n'
+                    if not use_tools:
+                        while True:
+                            piece = await run_in_threadpool(next, iterator, sentinel)
+                            if piece is sentinel:
+                                break
+                            choice = piece['choices'][0]
+                            if choice.get('finish_reason'):
+                                finish_reason = choice['finish_reason']
+                            delta = choice.get('text', '')
+                            if not delta:
+                                continue
+                            pieces += 1
+                            yield _chunk({'content': delta})
+                    else:
+                        accumulated_text = ''
+                        sent_content_idx = 0
+                        tool_mode = False
+                        tool_call_state = []
+                        tag = '<tool_call>'
+                        tag_len = len(tag)
+
+                        while True:
+                            piece = await run_in_threadpool(next, iterator, sentinel)
+                            if piece is sentinel:
+                                break
+                            choice = piece['choices'][0]
+                            if choice.get('finish_reason'):
+                                finish_reason = choice['finish_reason']
+                            delta = choice.get('text', '')
+                            if not delta:
+                                continue
+                            pieces += 1
+                            accumulated_text += delta
+
+                            if not tool_mode:
+                                tag_pos = accumulated_text.find(tag)
+                                if tag_pos != -1:
+                                    tool_mode = True
+                                    unsent = accumulated_text[sent_content_idx:tag_pos]
+                                    if unsent:
+                                        yield _chunk({'content': unsent})
+                                    sent_content_idx = tag_pos
+                                else:
+                                    overlap = 0
+                                    for k in range(min(tag_len - 1, len(accumulated_text)), 0, -1):
+                                        if accumulated_text.endswith(tag[:k]):
+                                            overlap = k
+                                            break
+                                    safe_end = len(accumulated_text) - overlap
+                                    if safe_end > sent_content_idx:
+                                        to_send = accumulated_text[sent_content_idx:safe_end]
+                                        yield _chunk({'content': to_send})
+                                        sent_content_idx = safe_end
+
+                            if tool_mode:
+                                tc_starts = [m.start() for m in re.finditer(r'<tool_call>', accumulated_text)]
+                                for i, start_pos in enumerate(tc_starts):
+                                    next_start = tc_starts[i + 1] if i + 1 < len(tc_starts) else len(accumulated_text)
+                                    close_match = re.search(r'</tool_call>', accumulated_text[start_pos:next_start])
+                                    if close_match:
+                                        end_pos = start_pos + close_match.start()
+                                        has_close = True
+                                    else:
+                                        end_pos = next_start
+                                        has_close = False
+
+                                    tc_text = accumulated_text[start_pos + tag_len:end_pos]
+
+                                    while len(tool_call_state) <= i:
+                                        tool_call_state.append({
+                                            'id': f'call_{uuid.uuid4().hex[:8]}',
+                                            'name': None,
+                                            'name_sent': False,
+                                            'streamed_args_len': 0,
+                                            'closed': False,
+                                        })
+                                    st = tool_call_state[i]
+
+                                    if not st['name_sent']:
+                                        m_name = re.search(r'"name"\s*:\s*"([^"]+)"', tc_text)
+                                        if m_name:
+                                            st['name'] = m_name.group(1)
+                                            st['name_sent'] = True
+                                            tc_delta = {
+                                                'index': i,
+                                                'id': st['id'],
+                                                'type': 'function',
+                                                'function': {'name': st['name']},
+                                            }
+                                            yield _chunk({'tool_calls': [tc_delta]})
+
+                                    m_args = re.search(r'"arguments"\s*:\s*', tc_text)
+                                    if m_args:
+                                        args_start = m_args.end()
+                                        while args_start < len(tc_text) and tc_text[args_start].isspace():
+                                            args_start += 1
+                                        if args_start < len(tc_text):
+                                            first_char = tc_text[args_start]
+                                            current_args_sub = ''
+                                            args_closed = False
+                                            if first_char in ('{', '['):
+                                                depth = 0
+                                                in_str = False
+                                                esc = False
+                                                for p in range(args_start, len(tc_text)):
+                                                    ch = tc_text[p]
+                                                    if in_str:
+                                                        if esc:
+                                                            esc = False
+                                                        elif ch == '\\':
+                                                            esc = True
+                                                        elif ch == '"':
+                                                            in_str = False
+                                                    else:
+                                                        if ch == '"':
+                                                            in_str = True
+                                                        elif ch in ('{', '['):
+                                                            depth += 1
+                                                        elif ch in ('}', ']'):
+                                                            depth -= 1
+                                                            if depth == 0:
+                                                                current_args_sub = tc_text[args_start : p + 1]
+                                                                args_closed = True
+                                                                break
+                                                if not args_closed:
+                                                    current_args_sub = tc_text[args_start:]
+                                            elif first_char == '"':
+                                                esc = False
+                                                for p in range(args_start + 1, len(tc_text)):
+                                                    ch = tc_text[p]
+                                                    if esc:
+                                                        esc = False
+                                                    elif ch == '\\':
+                                                        esc = True
+                                                    elif ch == '"':
+                                                        current_args_sub = tc_text[args_start : p + 1]
+                                                        args_closed = True
+                                                        break
+                                                if not args_closed:
+                                                    current_args_sub = tc_text[args_start:]
+                                            else:
+                                                for p in range(args_start, len(tc_text)):
+                                                    if tc_text[p] in (',', '}', ']', '\n'):
+                                                        current_args_sub = tc_text[args_start:p]
+                                                        args_closed = True
+                                                        break
+                                                if not args_closed:
+                                                    current_args_sub = tc_text[args_start:]
+
+                                            diff = current_args_sub[st['streamed_args_len']:]
+                                            if diff:
+                                                tc_delta = {
+                                                    'index': i,
+                                                    'function': {'arguments': diff},
+                                                }
+                                                yield _chunk({'tool_calls': [tc_delta]})
+                                                st['streamed_args_len'] += len(diff)
+
+                                            if args_closed:
+                                                st['closed'] = True
+                                            elif has_close:
+                                                st['closed'] = False
+                                                st['illegal_close'] = True
+                                        else:
+                                            if has_close:
+                                                st['closed'] = False
+                                                st['illegal_close'] = True
+                                    elif has_close:
+                                        if st['name_sent']:
+                                            st['closed'] = True
+                                        else:
+                                            st['closed'] = False
+                                            st['illegal_close'] = True
                 except Exception as exc:
                     stream_error = exc
                     logger.exception('stream generation error: %s', exc)
@@ -616,30 +924,36 @@ def create_app(manager: ModelManager, api_key: str):
 
             if stream_error is not None:
                 # 异常发生时必须发送携带 delta 和 finish_reason 的终结 chunk，不能静默断流
-                err_payload = {
-                    'id': chunk_id,
-                    'object': 'chat.completion.chunk',
-                    'created': created,
-                    'model': model_id,
-                    'choices': [
-                        {'index': 0, 'delta': {'content': f'\n[Error: {stream_error}]'}, 'finish_reason': 'stop'}
-                    ],
-                }
-                yield f'data: {json.dumps(err_payload, ensure_ascii=False)}\n\n'
+                yield _chunk({'content': f'\n[Error: {stream_error}]'}, 'stop')
                 yield 'data: [DONE]\n\n'
                 return
 
-            if finish_reason not in ('stop', 'length'):
-                finish_reason = 'length' if pieces >= kwargs['max_tokens'] else 'stop'
-            # OpenAI 流式契约：终结 chunk 携带 finish_reason，紧跟 [DONE]
-            payload_end = {
-                'id': chunk_id,
-                'object': 'chat.completion.chunk',
-                'created': created,
-                'model': model_id,
-                'choices': [{'index': 0, 'delta': {}, 'finish_reason': finish_reason}],
-            }
-            yield f'data: {json.dumps(payload_end, ensure_ascii=False)}\n\n'
+            if not use_tools:
+                if finish_reason not in ('stop', 'length'):
+                    finish_reason = 'length' if pieces >= kwargs['max_tokens'] else 'stop'
+            else:
+                is_truncated = finish_reason == 'length' or pieces >= kwargs['max_tokens']
+                if not tool_mode:
+                    unsent = accumulated_text[sent_content_idx:]
+                    if unsent:
+                        yield _chunk({'content': unsent})
+                    finish_reason = 'length' if is_truncated else 'stop'
+                else:
+                    has_valid_tool_call = bool(tool_call_state) and all(
+                        st['name_sent'] and st['closed'] and not st.get('illegal_close')
+                        for st in tool_call_state
+                    )
+                    if is_truncated:
+                        finish_reason = 'length'
+                    elif has_valid_tool_call:
+                        finish_reason = 'tool_calls'
+                    else:
+                        unsent = accumulated_text[sent_content_idx:]
+                        if unsent:
+                            yield _chunk({'content': unsent})
+                        finish_reason = 'stop'
+
+            yield _chunk({}, finish_reason)
             yield 'data: [DONE]\n\n'
 
         return StreamingResponse(event_stream(), media_type='text/event-stream')
