@@ -1,6 +1,7 @@
 # AGENTS.md
 
 ## 常用命令
+- **服务启动 (Serve)**: 固定监听 0.0.0.0:8000 (局域网固定IP访问)。命令: `python scripts/serve_gguf.py --port 8000`
 - **基准测试 (Benchmark)**: `python scripts/benchmark.py`
 - **量化转换 (Quantize)**: `python scripts/quantize.py`
 - **精度评估 (Evaluate)**: `python scripts/evaluate.py`
