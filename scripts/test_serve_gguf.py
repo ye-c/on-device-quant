@@ -15,6 +15,7 @@
 """
 
 import asyncio
+import gc
 import importlib.util
 import json
 import re
@@ -380,6 +381,58 @@ class HttpContractTest(unittest.TestCase):
             payload={'model': 'Q4_K_M', 'messages': [{'role': 'user', 'content': 'hi'}]},
         )
         self.assertEqual(status, 200)
+
+    def test_lock_released_when_client_disconnects_during_stream(self):
+        # 客户端在流式传输中途断连（http.disconnect）：互斥锁必须归还，否则后续全 503
+        scope = {
+            'type': 'http',
+            'asgi': {'version': '3.0', 'spec_version': '2.3'},
+            'http_version': '1.1',
+            'method': 'POST',
+            'scheme': 'http',
+            'path': '/v1/chat/completions',
+            'raw_path': b'/v1/chat/completions',
+            'query_string': b'',
+            'root_path': '',
+            'headers': [(k.lower().encode(), v.encode()) for k, v in AUTH.items()],
+            'client': ('127.0.0.1', 54321),
+            'server': ('127.0.0.1', 18080),
+        }
+        body = json.dumps({
+            'model': 'Q4_K_M',
+            'stream': True,
+            'messages': [{'role': 'user', 'content': 'hi'}],
+        }).encode()
+        queue = [{'type': 'http.request', 'body': body, 'more_body': False}]
+
+        async def receive():
+            if queue:
+                return queue.pop(0)
+            return {'type': 'http.disconnect'}
+
+        async def send(message):
+            pass
+
+        asyncio.run(self.app(scope, receive, send))
+        self.assertFalse(self.manager._lock.locked(), 'client disconnect leaked the lock')
+
+        # 锁已归还：下一请求正常 200
+        status, _ = asgi_request(
+            self.app,
+            'POST',
+            '/v1/chat/completions',
+            headers=AUTH,
+            payload={'model': 'Q4_K_M', 'messages': [{'role': 'user', 'content': 'hi'}]},
+        )
+        self.assertEqual(status, 200)
+
+    def test_lease_del_releases_lock_safety_net(self):
+        # 验证 Lease.__del__ 作为最终兜底能在对象被回收时幂等释放锁
+        lease = self.manager.acquire('Qwen2.5-3B-Instruct-Q4_K_M')
+        self.assertTrue(self.manager._lock.locked())
+        del lease
+        gc.collect()
+        self.assertFalse(self.manager._lock.locked(), 'Lease.__del__ failed to release lock')
 
     def test_stream_tail_finish_reason_stop(self):
         status, raw = asgi_request(

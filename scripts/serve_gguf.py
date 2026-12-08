@@ -402,6 +402,9 @@ class Lease:
         self._released = True
         self._manager._lock.release()
 
+    def __del__(self) -> None:
+        self.release()
+
     def __enter__(self) -> 'Lease':
         return self
 
@@ -537,6 +540,25 @@ def create_app(manager: ModelManager, api_key: str):
     from fastapi.concurrency import run_in_threadpool
     from fastapi.responses import JSONResponse, StreamingResponse
 
+    class SafeStreamingResponse(StreamingResponse):
+        """确保在客户端断连、异常或任务取消时，生成器被关闭且租约必然释放。"""
+
+        def __init__(self, content, *args, lease: Lease | None = None, **kwargs):
+            super().__init__(content, *args, **kwargs)
+            self.lease = lease
+
+        async def __call__(self, scope, receive, send):
+            try:
+                await super().__call__(scope, receive, send)
+            finally:
+                try:
+                    if hasattr(self.body_iterator, 'aclose'):
+                        await self.body_iterator.aclose()
+                except Exception:
+                    pass
+                if self.lease is not None:
+                    self.lease.release()
+
     registry = manager.registry
     app = FastAPI(title='on-device-quant GGUF serving')
 
@@ -637,13 +659,6 @@ def create_app(manager: ModelManager, api_key: str):
             # 未注册或歧义标识：404，不影响正在运行的模型
             return _error(404, f'Model {requested!r} not found or ambiguous')
 
-        try:
-            lease = await run_in_threadpool(manager.acquire, model_id)
-        except SwapTimeout as exc:
-            return _error(503, str(exc))
-        except (SwapFailed, EngineUnavailable) as exc:
-            return _error(500, str(exc))
-
         messages = body.get('messages') or []
         tools = body.get('tools')
         tool_choice = body.get('tool_choice')
@@ -651,6 +666,13 @@ def create_app(manager: ModelManager, api_key: str):
 
         prompt = build_prompt(messages, model_id, tools=tools, tool_choice=tool_choice)
         kwargs = _completion_kwargs(body, model_id)
+
+        try:
+            lease = await run_in_threadpool(manager.acquire, model_id)
+        except SwapTimeout as exc:
+            return _error(503, str(exc))
+        except (SwapFailed, EngineUnavailable) as exc:
+            return _error(500, str(exc))
 
         # 预检输入 token 数，若超过模型 n_ctx，直接在握手前返回 400（OpenAI 标准行为），
         # 避免流式建立后底层抛错断流，导致客户端报 'Stream ended without finish_reason'
@@ -669,13 +691,14 @@ def create_app(manager: ModelManager, api_key: str):
                 pass
 
         if not body.get('stream'):
-            def _complete_serialized():
-                try:
+            try:
+                def _complete_serialized():
                     return lease.llm(prompt, **kwargs)
-                finally:
-                    lease.release()
 
-            result = await run_in_threadpool(_complete_serialized)
+                result = await run_in_threadpool(_complete_serialized)
+            finally:
+                lease.release()
+
             choice = result['choices'][0]
             text = choice.get('text', '')
             usage = result.get('usage') or {}
@@ -956,7 +979,7 @@ def create_app(manager: ModelManager, api_key: str):
             yield _chunk({}, finish_reason)
             yield 'data: [DONE]\n\n'
 
-        return StreamingResponse(event_stream(), media_type='text/event-stream')
+        return SafeStreamingResponse(event_stream(), media_type='text/event-stream', lease=lease)
 
     return app
 
